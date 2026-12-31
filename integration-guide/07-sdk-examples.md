@@ -734,6 +734,22 @@ if __name__ == '__main__':
 
 ### React Component
 
+The browser never holds your access token. A small route on your backend gets a
+stream ticket for it:
+
+```typescript
+// Your backend (Express). It holds the access token; the browser never sees it.
+app.post('/my-backend/stream-ticket', async (req, res) => {
+  // Check here that the signed-in user may see this room.
+  const r = await fetch('https://core.interactor.com/api/v1/stream-tickets', {
+    method: 'POST',
+    headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: req.body.kind, id: req.body.id }),
+  });
+  res.status(r.status).json(await r.json());
+});
+```
+
 ```tsx
 import { useEffect, useState, useRef } from 'react';
 
@@ -743,75 +759,100 @@ interface Message {
   content: string;
 }
 
-function ChatRoom({ roomId, token }: { roomId: string; token: string }) {
+function ChatRoom({ roomId }: { roomId: string }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [status, setStatus] = useState<string>('');
   const eventSourceRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
-    const eventSource = new EventSource(
-      `https://core.interactor.com/api/v1/agents/rooms/${roomId}/stream?token=${token}`
-    );
-    eventSourceRef.current = eventSource;
+    let closed = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
 
-    // Connection established
-    eventSource.addEventListener('connected', (event) => {
-      const data = JSON.parse(event.data);
-      console.log('Connected to room:', data.room_id);
-    });
+    async function open() {
+      // EventSource can't set headers, and your token must never go in a URL.
+      // Your backend calls POST /api/v1/stream-tickets with its token and returns
+      // { ticket, stream_path, expires_at }. A ticket opens one stream, once,
+      // within 60 seconds.
+      const res = await fetch('/my-backend/stream-ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'room', id: roomId }),
+      });
+      if (!res.ok) throw new Error(`Could not get a stream ticket (${res.status})`);
+      const { ticket, stream_path } = await res.json();
+      if (closed) return;
 
-    // User message received (for multi-client sync)
-    eventSource.addEventListener('agent.message_received', (event) => {
-      const data = JSON.parse(event.data);
-      if (data.role === 'user') {
-        // Optionally refresh messages list
-      }
-    });
+      const eventSource = new EventSource(
+        `https://core.interactor.com${stream_path}?ticket=${encodeURIComponent(ticket)}`
+      );
+      eventSourceRef.current = eventSource;
 
-    // Status updates (e.g., "Thinking...", "Searching...")
-    eventSource.addEventListener('agent.status', (event) => {
-      const data = JSON.parse(event.data);
-      setStatus(data.message);
-    });
+      // Connection established
+      eventSource.addEventListener('connected', (event) => {
+        const data = JSON.parse(event.data);
+        console.log('Connected to room:', data.room_id);
+      });
 
-    // Assistant response ready (complete message, not streamed)
-    eventSource.addEventListener('agent.response_sent', (event) => {
-      const data = JSON.parse(event.data);
-      setMessages((prev) => [...prev, {
-        id: data.message_id,
-        role: 'assistant',
-        content: data.response
-      }]);
-      setStatus('');
-    });
+      // User message received (for multi-client sync)
+      eventSource.addEventListener('agent.message_received', (event) => {
+        const data = JSON.parse(event.data);
+        if (data.role === 'user') {
+          // Optionally refresh messages list
+        }
+      });
 
-    // Error occurred
-    eventSource.addEventListener('agent.error', (event) => {
-      const data = JSON.parse(event.data);
-      console.error('Agent error:', data.message);
-      setStatus('');
-    });
+      // Status updates (e.g., "Thinking...", "Searching...")
+      eventSource.addEventListener('agent.status', (event) => {
+        const data = JSON.parse(event.data);
+        setStatus(data.message);
+      });
 
-    // Keepalive ping
-    eventSource.addEventListener('ping', () => {
-      // Connection healthy
-    });
+      // Assistant response ready (complete message, not streamed)
+      eventSource.addEventListener('agent.response_sent', (event) => {
+        const data = JSON.parse(event.data);
+        setMessages((prev) => [...prev, {
+          id: data.message_id,
+          role: 'assistant',
+          content: data.response
+        }]);
+        setStatus('');
+      });
 
-    // Stream ending
-    eventSource.addEventListener('done', (event) => {
-      const data = JSON.parse(event.data);
-      console.log('Stream ended:', data.reason);
-      eventSource.close();
-    });
+      // Error occurred
+      eventSource.addEventListener('agent.error', (event) => {
+        const data = JSON.parse(event.data);
+        console.error('Agent error:', data.message);
+        setStatus('');
+      });
 
-    eventSource.onerror = () => {
-      eventSource.close();
-    };
+      // Keepalive ping
+      eventSource.addEventListener('ping', () => {
+        // Connection healthy
+      });
+
+      // Stream ending
+      eventSource.addEventListener('done', (event) => {
+        const data = JSON.parse(event.data);
+        console.log('Stream ended:', data.reason);
+        closed = true;
+        eventSource.close();
+      });
+
+      // A ticket works once, so reconnect with a fresh one
+      eventSource.onerror = () => {
+        eventSource.close();
+        if (!closed) retry = setTimeout(() => open().catch(console.error), 2000);
+      };
+    }
+
+    open().catch(console.error);
 
     return () => {
-      eventSource.close();
+      closed = true;
+      clearTimeout(retry);
+      eventSourceRef.current?.close();
     };
-  }, [roomId, token]);
+  }, [roomId]);
 
   return (
     <div>

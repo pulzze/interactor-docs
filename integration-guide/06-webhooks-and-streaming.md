@@ -458,21 +458,54 @@ For real-time streaming, use SSE endpoints instead of webhooks.
 
 ### Authentication
 
-SSE endpoints support two authentication methods:
+Server-side clients, and any client that can set headers, send the usual header:
 
-1. **Authorization Header** (preferred for server-side):
-   ```bash
-   curl -N https://core.interactor.com/api/v1/workflows/instances/inst_xyz/stream \
-     -H "Authorization: Bearer <token>" \
-     -H "Accept: text/event-stream"
+```bash
+curl -N https://core.interactor.com/api/v1/workflows/instances/inst_xyz/stream \
+  -H "Authorization: Bearer <token>" \
+  -H "Accept: text/event-stream"
+```
+
+A browser's `EventSource` cannot set headers. Never put your sign-in token in
+the stream URL: URLs end up in proxy logs, browser history and Referer
+headers. Get a **stream ticket** instead, then put the ticket in the URL:
+
+1. Ask for a ticket, with the Authorization header (from your backend, or
+   from the browser if it already holds the token):
+
+   ```
+   POST /api/v1/stream-tickets
+   Authorization: Bearer <token>
+   Content-Type: application/json
+
+   {"kind": "workflow_instance", "id": "<instance_id>"}
    ```
 
-2. **Query Parameter** (required for browser EventSource):
-   ```
-   https://core.interactor.com/api/v1/workflows/instances/inst_xyz/stream?token=<token>
+   Use `"kind": "room"` with a room id for `/agents/rooms/{id}/stream`.
+
+   Response `201 Created`:
+
+   ```json
+   {
+     "ticket": "SFMyNTY...",
+     "stream_path": "/api/v1/workflows/instances/<instance_id>/stream",
+     "expires_at": "2026-11-19T10:01:00Z"
+   }
    ```
 
-> **Note:** Browser's native `EventSource` API cannot set custom headers, so use the query parameter method for browser clients.
+   `404` means the room or instance does not exist or is not yours.
+
+2. Open the stream with the ticket:
+
+   ```javascript
+   const es = new EventSource(
+     `https://core.interactor.com${stream_path}?ticket=${encodeURIComponent(ticket)}`
+   );
+   ```
+
+A ticket opens that one stream, once, within 60 seconds. When the connection
+drops, fetch a new ticket and open a new `EventSource`; the old ticket is
+refused with `401`. A `?token=` on a stream URL is refused with `401`.
 
 ### Workflow Instance Stream
 
@@ -579,12 +612,19 @@ data: {"timestamp":"2026-02-05T12:00:30Z"}
 ### Browser
 
 ```typescript
-const token = 'your_access_token';
 const roomId = 'room_xyz';
 
-// Browser EventSource requires token in URL (can't set headers)
+// EventSource can't set headers, and your access token must never go in a URL.
+// Get a single-use stream ticket first: your backend calls
+// POST /api/v1/stream-tickets with its token and returns the JSON.
+const { ticket, stream_path } = await fetch('/my-backend/stream-ticket', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ kind: 'room', id: roomId })
+}).then((r) => r.json());
+
 const eventSource = new EventSource(
-  `https://core.interactor.com/api/v1/agents/rooms/${roomId}/stream?token=${token}`
+  `https://core.interactor.com${stream_path}?ticket=${encodeURIComponent(ticket)}`
 );
 
 eventSource.addEventListener('connected', (event) => {
@@ -619,7 +659,9 @@ eventSource.addEventListener('done', (event) => {
 
 eventSource.onerror = (error) => {
   console.error('SSE error:', error);
-  // EventSource will auto-reconnect by default
+  // A ticket works once, so the browser's automatic retry is refused.
+  // Close this stream and open a new one with a fresh ticket.
+  eventSource.close();
 };
 ```
 

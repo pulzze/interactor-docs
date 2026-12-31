@@ -245,21 +245,33 @@ curl -X DELETE https://auth.interactor.com/api/v1/admin/orgs/your-company/applic
 
 ## SSE Authentication
 
-For Server-Sent Events endpoints (like agent streaming), the browser's EventSource API doesn't support custom headers. Use query parameter authentication instead:
+Server-Sent Events endpoints (like agent streaming) take the same `Authorization: Bearer` header as every other endpoint:
 
 ```javascript
-// Browser EventSource (can't use headers)
-const eventSource = new EventSource(
-  `https://core.interactor.com/api/v1/agents/rooms/${roomId}/stream?token=${accessToken}`
-);
-
-// Server-side (use header)
+// Server-side: use the header
 fetch(`https://core.interactor.com/api/v1/agents/rooms/${roomId}/stream`, {
-  headers: { 'Authorization': `Bearer ${accessToken}` }
+  headers: { 'Authorization': `Bearer ${accessToken}`, 'Accept': 'text/event-stream' }
 });
 ```
 
-Both methods are supported on all SSE endpoints.
+A browser's `EventSource` can't set headers, and your access token must never go in a URL: URLs end up in proxy logs, browser history and Referer headers. A browser opens the stream with a **stream ticket** instead, a single-use credential for one stream that is valid for 60 seconds. Your backend asks for the ticket with its access token and hands the browser only the ticket:
+
+```javascript
+// Your backend: get a stream ticket (use kind 'workflow_instance' for a workflow stream)
+const res = await fetch('https://core.interactor.com/api/v1/stream-tickets', {
+  method: 'POST',
+  headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ kind: 'room', id: roomId })
+});
+const { ticket, stream_path } = await res.json(); // 201 Created
+
+// Browser: open the stream with the ticket
+const eventSource = new EventSource(
+  `https://core.interactor.com${stream_path}?ticket=${encodeURIComponent(ticket)}`
+);
+```
+
+A ticket opens its stream once. To reconnect, get a new ticket. A `?token=` on a stream URL is refused with `401`. See [Webhooks and Streaming](06-webhooks-and-streaming.md#authentication) for the full request and response.
 
 ---
 

@@ -1470,18 +1470,21 @@ function cleanup() {
 ### Browser (Native EventSource)
 
 ```typescript
-const token = 'your_access_token';
 const roomId = 'room_xyz';
 
-// Note: EventSource doesn't support custom headers
-// Pass token as query parameter
-const eventSource = new EventSource(
-  `https://core.interactor.com/api/v1/agents/rooms/${roomId}/stream?token=${token}`
-);
+// EventSource doesn't support custom headers, and the access token must never
+// go in a URL (core refuses `?token=` on stream URLs with 401). Get a single-use
+// stream ticket first: your backend calls POST /api/v1/stream-tickets with its
+// token and returns the JSON. A ticket opens one stream, once, within 60 seconds.
+const { ticket, stream_path } = await fetch('/my-backend/stream-ticket', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ kind: 'room', id: roomId })
+}).then((r) => r.json());
 
-// ⚠️ SECURITY NOTE: Token in URL may appear in server access logs.
-// For enhanced security, use short-lived tokens specifically for SSE connections.
-// Consider using a dedicated SSE token endpoint that issues time-limited tokens.
+const eventSource = new EventSource(
+  `https://core.interactor.com${stream_path}?ticket=${encodeURIComponent(ticket)}`
+);
 
 // Handle different event types
 eventSource.addEventListener('message', (event) => {
@@ -1565,12 +1568,29 @@ export function useChatStream({ roomId, token, onError }: UseChatStreamOptions) 
     onErrorRef.current = onError;
   }, [onError]);
 
-  const connect = useCallback(() => {
+  const connect = useCallback(async () => {
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
     }
 
-    const url = `https://core.interactor.com/api/v1/agents/rooms/${roomId}/stream?token=${token}`;
+    // EventSource can't set headers, and the token must never go in a URL:
+    // get a single-use stream ticket (valid 60 seconds) for every connection.
+    let ticket: string;
+    let stream_path: string;
+    try {
+      const res = await fetch('https://core.interactor.com/api/v1/stream-tickets', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'room', id: roomId }),
+      });
+      if (!res.ok) throw new Error(`Could not get a stream ticket (${res.status})`);
+      ({ ticket, stream_path } = await res.json());
+    } catch (error) {
+      onErrorRef.current?.(error as Error);
+      return;
+    }
+
+    const url = `https://core.interactor.com${stream_path}?ticket=${encodeURIComponent(ticket)}`;
     const eventSource = new EventSource(url);
     eventSourceRef.current = eventSource;
 

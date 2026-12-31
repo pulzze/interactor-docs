@@ -443,8 +443,9 @@ Assistant responses are generated asynchronously after you send a user message. 
 Subscribe to room events for streaming tokens as they're generated.
 
 > **Note**: The standard browser `EventSource` API doesn't support custom headers.
-> Use the `eventsource` npm package for Node.js, or pass the token as a query parameter
-> if your API supports it.
+> Use the `eventsource` npm package for Node.js, or, in a browser, open the stream with a
+> single-use stream ticket (see *Authentication for Streaming* below). Never put the access
+> token itself in the URL: core refuses `?token=` on stream URLs with 401.
 
 **Node.js with `eventsource` package:**
 ```typescript
@@ -1128,20 +1129,25 @@ data: {"type":"done","message_id":"msg_123"}
 
 The standard browser `EventSource` API does not support custom headers. Use one of these approaches:
 
-**Option 1: Short-Lived Token in Query Parameter (Recommended for Browsers)**
+**Option 1: Stream Ticket in the URL (Recommended for Browsers)**
 
 ```typescript
-// 1. Get a short-lived streaming token (valid 60 seconds)
-const { streaming_token } = await fetch('/api/v1/agents/rooms/{room_id}/stream-token', {
+// 1. Get a single-use stream ticket (opens this one stream, once, within 60 seconds).
+//    Do this from your backend, which holds the access token.
+const { ticket, stream_path } = await fetch('https://core.interactor.com/api/v1/stream-tickets', {
   method: 'POST',
-  headers: { 'Authorization': `Bearer ${accessToken}` }
+  headers: { 'Authorization': `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ kind: 'room', id: roomId }) // 'workflow_instance' for a workflow stream
 }).then(r => r.json());
 
-// 2. Connect with token in query string
+// 2. Connect with the ticket in the query string. To reconnect, get a new ticket.
 const eventSource = new EventSource(
-  `https://core.interactor.com/api/v1/agents/rooms/${roomId}/stream?token=${streaming_token}`
+  `https://core.interactor.com${stream_path}?ticket=${encodeURIComponent(ticket)}`
 );
 ```
+
+Never put the access token itself in the URL: URLs end up in proxy logs and browser
+history, and core refuses `?token=` on stream URLs with 401.
 
 **Option 2: Fetch API with ReadableStream**
 
