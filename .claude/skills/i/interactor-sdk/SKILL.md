@@ -934,15 +934,33 @@ export class InteractorClient {
   // ============================================================================
   // SSE Streaming URLs
   // ============================================================================
+  // A browser's EventSource can't set headers, and the access token must never
+  // go in a URL (core refuses `?token=` on stream URLs with 401). Each call gets
+  // a single-use stream ticket, valid for 60 seconds, and returns a URL that
+  // opens the stream once. Call it again for every connect and reconnect.
 
   async getRoomStreamUrl(namespace: string, roomId: string): Promise<string> {
-    const token = await this.getAccessToken();
-    return `${this.config.coreApiUrl}/rooms/${roomId}/stream?token=${token}&namespace=${namespace}`;
+    return this.getStreamUrl(namespace, 'room', roomId);
   }
 
   async getWorkflowStreamUrl(namespace: string, instanceId: string): Promise<string> {
-    const token = await this.getAccessToken();
-    return `${this.config.coreApiUrl}/workflow-instances/${instanceId}/stream?token=${token}&namespace=${namespace}`;
+    return this.getStreamUrl(namespace, 'workflow_instance', instanceId);
+  }
+
+  private async getStreamUrl(
+    namespace: string,
+    kind: 'room' | 'workflow_instance',
+    id: string
+  ): Promise<string> {
+    const response = await this.coreClient.post<{
+      ticket: string;
+      stream_path: string;
+      expires_at: string;
+    }>('/stream-tickets', { kind, id }, { headers: { 'X-Namespace': namespace } });
+    const { ticket, stream_path } = response.data;
+    const url = new URL(stream_path, this.config.coreApiUrl);
+    url.searchParams.set('ticket', ticket);
+    return url.toString();
   }
 
   // ============================================================================
@@ -1180,6 +1198,7 @@ import time
 from typing import Any, Dict, List, Optional, TypeVar
 from dataclasses import dataclass
 from enum import Enum
+from urllib.parse import quote, urljoin
 
 import httpx
 
@@ -2103,14 +2122,25 @@ class InteractorClient:
     # ============================================================================
 
     async def get_room_stream_url(self, namespace: str, room_id: str) -> str:
-        """Get SSE stream URL for a room."""
-        token = await self._get_access_token()
-        return f"{self.config.core_api_url}/rooms/{room_id}/stream?token={token}&namespace={namespace}"
+        """Get a single-use SSE stream URL for a room. Call again to reconnect."""
+        return await self._get_stream_url(namespace, "room", room_id)
 
     async def get_workflow_stream_url(self, namespace: str, instance_id: str) -> str:
-        """Get SSE stream URL for a workflow instance."""
-        token = await self._get_access_token()
-        return f"{self.config.core_api_url}/workflow-instances/{instance_id}/stream?token={token}&namespace={namespace}"
+        """Get a single-use SSE stream URL for a workflow instance. Call again to reconnect."""
+        return await self._get_stream_url(namespace, "workflow_instance", instance_id)
+
+    async def _get_stream_url(self, namespace: str, kind: str, resource_id: str) -> str:
+        # A browser's EventSource can't set headers, and the access token must never
+        # go in a URL (core refuses `?token=` on stream URLs with 401). A stream
+        # ticket opens this one stream, once, within 60 seconds.
+        response = await self._request(
+            "POST",
+            "/stream-tickets",
+            namespace=namespace,
+            json={"kind": kind, "id": resource_id},
+        )
+        url = urljoin(self.config.core_api_url, response["stream_path"])
+        return f"{url}?ticket={quote(response['ticket'], safe='')}"
 ```
 
 ### Python Usage Example (Async)
@@ -2905,7 +2935,9 @@ interface UseInteractorStreamResult {
   isConnected: boolean;
   events: StreamEvent[];
   streamingContent: string;
-  connect: (url: string) => void;
+  // getUrl runs for every connect and reconnect: each stream URL carries a
+  // single-use ticket, so a URL can't be reused.
+  connect: (getUrl: () => Promise<string>) => void;
   disconnect: () => void;
 }
 
@@ -2925,7 +2957,7 @@ export function useInteractorStream(
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const currentUrlRef = useRef<string | null>(null);
+  const getUrlRef = useRef<(() => Promise<string>) | null>(null);
 
   const clearReconnectTimeout = useCallback(() => {
     if (reconnectTimeoutRef.current) {
@@ -2941,17 +2973,26 @@ export function useInteractorStream(
       eventSourceRef.current = null;
     }
     setIsConnected(false);
-    currentUrlRef.current = null;
+    getUrlRef.current = null;
   }, [clearReconnectTimeout]);
 
-  const connect = useCallback((url: string) => {
+  const connect = useCallback(async (getUrl: () => Promise<string>) => {
     // Clean up existing connection
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
     }
     clearReconnectTimeout();
 
-    currentUrlRef.current = url;
+    getUrlRef.current = getUrl;
+    let url: string;
+    try {
+      url = await getUrl();
+    } catch (error) {
+      onError?.(error as Error);
+      return;
+    }
+    // Disconnected or replaced while the ticket was on its way
+    if (getUrlRef.current !== getUrl) return;
     const eventSource = new EventSource(url);
     eventSourceRef.current = eventSource;
 
@@ -2988,10 +3029,10 @@ export function useInteractorStream(
       onError?.(err);
 
       // Auto-reconnect
-      if (autoReconnect && currentUrlRef.current) {
+      if (autoReconnect && getUrlRef.current) {
         reconnectTimeoutRef.current = setTimeout(() => {
-          if (currentUrlRef.current) {
-            connect(currentUrlRef.current);
+          if (getUrlRef.current) {
+            connect(getUrlRef.current);
           }
         }, reconnectInterval);
       }
@@ -3087,11 +3128,7 @@ export function InteractorChat({ client, namespace, roomId }: InteractorChatProp
 
   // Connect to SSE stream
   useEffect(() => {
-    async function connectToStream() {
-      const url = await client.getRoomStreamUrl(namespace, roomId);
-      connect(url);
-    }
-    connectToStream();
+    connect(() => client.getRoomStreamUrl(namespace, roomId));
     return () => disconnect();
   }, [client, namespace, roomId, connect, disconnect]);
 
@@ -3632,7 +3669,7 @@ interface ErrorResponse {
 | `GET` | `/rooms/{id}` | Get room by ID |
 | `PATCH` | `/rooms/{id}` | Update room metadata |
 | `DELETE` | `/rooms/{id}` | Delete room |
-| `GET` | `/rooms/{id}/stream` | SSE stream (with token query param) |
+| `GET` | `/rooms/{id}/stream` | SSE stream (open with a single-use `?ticket=` from `POST /stream-tickets`) |
 
 #### Messages Endpoints
 
